@@ -16,12 +16,9 @@ import {
   cloudflareAccessHeaders,
   gzipArtifact,
   jstDateParts,
-  normalizeCountRows,
-  parseWranglerJson,
-  previousJstDate,
-  snapshotTables,
-  tableCountQuery
+  previousJstDate
 } from "./backup-support.mjs";
+import { restoreSnapshot } from "./snapshot-sqlite.mjs";
 
 const DATABASE = process.env.HYDRO_BACKUP_DATABASE || "hydroponics";
 const BUCKET = process.env.HYDRO_BACKUP_BUCKET || "hydroponics-backups";
@@ -44,6 +41,7 @@ function wrangler(args, options = {}) {
       stdio: options.stdio ?? ["ignore", "pipe", "pipe"]
     });
   } catch (error) {
+    if (args[0] === "d1") throw new Error(`D1 export failed (exit ${error.status})`);
     const detail = [error?.stdout, error?.stderr].filter(Boolean).join("\n").trim();
     throw new Error(detail || `Wrangler command failed: ${args.slice(0, 3).join(" ")}`);
   }
@@ -90,26 +88,23 @@ async function main() {
     ];
     if (LOCAL_SOURCE) exportArguments.push("--local", "--cwd", SOURCE_DIRECTORY);
     else exportArguments.push("--remote");
-    wrangler(exportArguments, { stdio: "inherit" });
+    console.time("D1 export");
+    wrangler(exportArguments); // Never log signed download URLs.
+    console.timeEnd("D1 export");
 
     const sql = readFileSync(sqlPath);
     validateSql(sql);
+    console.log("SQL bytes:", sql.length);
+    console.time("SQLite restore and validation");
+    const tableCounts = restoreSnapshot(sql, join(temporary, "validation.sqlite"));
+    console.timeEnd("SQLite restore and validation");
+    console.time("Compression");
     const sqlArchive = gzipArtifact(sql);
     const sqlArchivePath = `${sqlPath}.gz`;
     writeFileSync(sqlArchivePath, sqlArchive);
 
-    const validationPersistence = join(temporary, "validation-d1");
-    wrangler([
-      "d1", "execute", DATABASE,
-      "--local", "--persist-to", validationPersistence,
-      "--file", sqlPath, "--yes"
-    ], { stdio: ["ignore", "ignore", "pipe"] });
-    const countsOutput = wrangler([
-      "d1", "execute", DATABASE,
-      "--local", "--persist-to", validationPersistence, "--json",
-      "--command", tableCountQuery(snapshotTables(sql))
-    ]);
-    const tableCounts = normalizeCountRows(parseWranglerJson(countsOutput));
+    console.timeEnd("Compression");
+    console.time("Sensor export");
 
     const sensorResponse = await fetch(
       `${HISTORY_URL}/admin/api/export.json?date=${encodeURIComponent(yesterday)}`,
@@ -128,6 +123,7 @@ async function main() {
     const sensorArchive = gzipArtifact(sensorJson);
     const sensorArchivePath = join(temporary, "sensor.json.gz");
     writeFileSync(sensorArchivePath, sensorArchive);
+    console.timeEnd("Sensor export");
 
     const dailySqlKey = `d1/daily/${year}/${month}/${day}/hydroponics-${stamp}.sql.gz`;
     const sensorKey = `sensor/daily/${yesterday.slice(0, 4)}/${yesterday.slice(5, 7)}/${yesterday}.json.gz`;
@@ -157,6 +153,7 @@ async function main() {
       copyFileSync(manifestPath, join(OUTPUT_DIRECTORY, "manifest.json"));
     }
 
+    console.time("R2 publication");
     putObject(dailySqlKey, sqlArchivePath, "application/gzip");
     putObject(sensorKey, sensorArchivePath, "application/gzip");
     putObject(manifestKey, manifestPath, "application/json");
@@ -173,6 +170,7 @@ async function main() {
       putObject("manifests/latest-weekly.json", weeklyManifestPath, "application/json");
     }
 
+    console.timeEnd("R2 publication");
     console.log(JSON.stringify({
       status: DRY_RUN ? "validated" : "uploaded",
       source_mode: LOCAL_SOURCE ? "local" : "remote",
