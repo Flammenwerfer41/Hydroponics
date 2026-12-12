@@ -1,16 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import {
-  compareTableCounts,
-  normalizeCountRows,
-  parseWranglerJson,
-  snapshotTables,
-  tableCountQuery,
-  verifyArtifact
-} from "./backup-support.mjs";
+import { compareTableCounts, verifyArtifact } from "./backup-support.mjs";
+import { restoreSnapshot } from "./snapshot-sqlite.mjs";
 
 function argument(name) {
   const index = process.argv.indexOf(name);
@@ -20,9 +11,6 @@ function argument(name) {
 const manifestArgument = argument("--manifest");
 const archiveArgument = argument("--archive");
 const persistenceArgument = argument("--persist-to");
-const DATABASE = argument("--database") || "hydroponics";
-const WRANGLER = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
-
 if (!manifestArgument || !archiveArgument || !persistenceArgument) {
   console.error("Usage: node scripts/restore-d1-backup.mjs --manifest <file> --archive <file> --persist-to <new-directory>");
   process.exit(2);
@@ -36,40 +24,14 @@ if (existsSync(persistencePath)) {
   process.exit(2);
 }
 
-function wrangler(args) {
-  try {
-    return execFileSync(process.execPath, [WRANGLER, ...args], {
-      cwd: new URL("..", import.meta.url),
-      encoding: "utf8",
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-  } catch (error) {
-    const detail = [error?.stdout, error?.stderr].filter(Boolean).join("\n").trim();
-    throw new Error(detail || `Wrangler command failed: ${args.slice(0, 3).join(" ")}`);
-  }
-}
-
-const temporary = mkdtempSync(join(tmpdir(), "hydroponics-restore-"));
+let created = false;
 try {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   const archive = readFileSync(archivePath);
   const sql = verifyArtifact(archive, manifest?.artifacts?.database);
-  const sqlPath = join(temporary, "restore.sql");
-  writeFileSync(sqlPath, sql);
   mkdirSync(persistencePath, { recursive: false });
-
-  wrangler([
-    "d1", "execute", DATABASE,
-    "--local", "--persist-to", persistencePath,
-    "--file", sqlPath, "--yes"
-  ]);
-  const countOutput = wrangler([
-    "d1", "execute", DATABASE,
-    "--local", "--persist-to", persistencePath,
-    "--json", "--command", tableCountQuery(snapshotTables(sql))
-  ]);
-  const restoredCounts = normalizeCountRows(parseWranglerJson(countOutput));
+  created = true;
+  const restoredCounts = restoreSnapshot(sql, join(persistencePath, "snapshot.sqlite"));
   const mismatches = compareTableCounts(manifest.snapshot_table_counts, restoredCounts);
   if (mismatches.length) {
     throw new Error(`Restore row-count comparison failed: ${JSON.stringify(mismatches)}`);
@@ -81,9 +43,7 @@ try {
     table_counts: restoredCounts
   }, null, 2));
 } catch (error) {
-  rmSync(persistencePath, { recursive: true, force: true });
+  if (created) rmSync(persistencePath, { recursive: true, force: true });
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;
-} finally {
-  rmSync(temporary, { recursive: true, force: true });
 }

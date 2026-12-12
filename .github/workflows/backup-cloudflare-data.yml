@@ -5,6 +5,11 @@ on:
     # 02:30 JST; GitHub cron uses UTC.
     - cron: "30 17 * * *"
   workflow_dispatch:
+    inputs:
+      sensor_dates:
+        description: "Optional: only fill missing sensor archives (comma-separated YYYY-MM-DD, max 14)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -45,4 +50,6 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Export, validate and upload backups
+        env:
+          HYDRO_SENSOR_DATES: ${{ inputs.sensor_dates }}
         run: pnpm run backup:run

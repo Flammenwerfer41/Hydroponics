@@ -65,6 +65,47 @@ function validateSql(sql) {
   }
 }
 
+async function sensorExport(date) {
+  const response = await fetch(`${HISTORY_URL}/admin/api/export.json?date=${date}`, {
+    headers: cloudflareAccessHeaders(process.env.CF_ACCESS_CLIENT_ID, process.env.CF_ACCESS_CLIENT_SECRET)
+  });
+  if (!response.ok) throw new Error(`Sensor export failed with HTTP ${response.status}`);
+  return response.json();
+}
+
+function sensorPath(date) {
+  return `sensor/daily/${date.slice(0, 4)}/${date.slice(5, 7)}/${date}.json.gz`;
+}
+
+async function fillMissing(input, yesterday, temporary) {
+  const dates = [...new Set(input.split(",").map(date => date.trim()))];
+  if (dates.length > 14 || dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+    date > yesterday || new Date(date).toISOString().slice(0, 10) !== date)) {
+    throw new Error("Expected up to 14 completed calendar dates");
+  }
+  for (const date of dates) {
+    const key = sensorPath(date);
+    const file = join(temporary, date + ".gz");
+    try {
+      wrangler(["r2", "object", "get", `${BUCKET}/${key}`, "--remote", "--file", file]);
+      console.log("Already archived:", date);
+      continue;
+    } catch (error) {
+      if (!error.message.includes("The specified key does not exist")) throw error;
+    }
+    const data = await sensorExport(date);
+    const start = Date.parse(date + "T00:00:00+09:00");
+    if (!Array.isArray(data.readings) || !data.readings.length || data.count !== data.readings.length ||
+        !data.readings.every(row => {
+          const elapsed = Date.parse(row.measured_at) - start;
+          return elapsed >= 0 && elapsed < 86400000;
+        })) throw new Error("Invalid sensor archive: " + date);
+    writeFileSync(file, gzipArtifact(Buffer.from(JSON.stringify(data, null, 2) + "\n")));
+    putObject(key, file, "application/gzip");
+    console.log("Validated sensor archive:", date, data.count);
+  }
+}
+
 async function main() {
   if (LOCAL_SOURCE && !SOURCE_DIRECTORY) {
     throw new Error("--local requires --source-dir <Wrangler project directory>");
@@ -80,6 +121,9 @@ async function main() {
   const temporary = mkdtempSync(join(tmpdir(), "hydroponics-backup-"));
 
   try {
+    if (process.env.HYDRO_SENSOR_DATES) {
+      return await fillMissing(process.env.HYDRO_SENSOR_DATES, yesterday, temporary);
+    }
     const sqlPath = join(temporary, "hydroponics.sql");
     const exportArguments = [
       "d1", "export", DATABASE,
@@ -106,19 +150,7 @@ async function main() {
     console.timeEnd("Compression");
     console.time("Sensor export");
 
-    const sensorResponse = await fetch(
-      `${HISTORY_URL}/admin/api/export.json?date=${encodeURIComponent(yesterday)}`,
-      {
-        headers: cloudflareAccessHeaders(
-          process.env.CF_ACCESS_CLIENT_ID,
-          process.env.CF_ACCESS_CLIENT_SECRET
-        )
-      }
-    );
-    if (!sensorResponse.ok) {
-      throw new Error(`Sensor export failed with HTTP ${sensorResponse.status}`);
-    }
-    const sensorObject = await sensorResponse.json();
+    const sensorObject = await sensorExport(yesterday);
     const sensorJson = Buffer.from(`${JSON.stringify(sensorObject, null, 2)}\n`, "utf8");
     const sensorArchive = gzipArtifact(sensorJson);
     const sensorArchivePath = join(temporary, "sensor.json.gz");
@@ -126,7 +158,7 @@ async function main() {
     console.timeEnd("Sensor export");
 
     const dailySqlKey = `d1/daily/${year}/${month}/${day}/hydroponics-${stamp}.sql.gz`;
-    const sensorKey = `sensor/daily/${yesterday.slice(0, 4)}/${yesterday.slice(5, 7)}/${yesterday}.json.gz`;
+    const sensorKey = sensorPath(yesterday);
     const manifestKey = `manifests/daily/${year}/${month}/${day}/manifest-${stamp}.json`;
     const artifacts = {
       database: artifactMetadata(sql, sqlArchive, dailySqlKey, "application/sql"),

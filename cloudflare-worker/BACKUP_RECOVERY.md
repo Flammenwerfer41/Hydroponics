@@ -46,7 +46,7 @@ workflow cannot create repeated failed runs before the bucket and credentials ar
 
 ## Manual backup
 
-From `cloudflare-worker`, an authenticated Wrangler session can run:
+Use Node 22.13+ or 24. From `cloudflare-worker`, an authenticated Wrangler session can run:
 
 ```powershell
 npm run backup:run
@@ -82,7 +82,10 @@ node scripts/restore-d1-backup.mjs `
 ```
 
 The restore command verifies compressed and uncompressed SHA-256 hashes, imports the SQL into
-a new local Wrangler D1 directory, and compares every application table count with the snapshot.
+a new standalone SQLite file (`<target>/snapshot.sqlite`), runs integrity and foreign-key
+checks, and compares application table counts with the snapshot. This is not a Wrangler
+state directory. Both backup and recovery use SQLite directly to avoid building one
+large in-memory Wrangler batch with per-statement results.
 It refuses an existing target directory and deletes a failed restore target.
 
 Only after a local drill succeeds should a replacement remote D1 database be created, imported,
